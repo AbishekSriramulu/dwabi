@@ -102,6 +102,27 @@ Prepared policies support replay. Use the stock evaluator command above with `DW
 
 The package's FEV tests run against the same checkout and installed environment. Set `DWABI_FEV_CHECKOUT` to the FEV checkout and run `python -m pytest test/fev` from the D-wabi source tree.
 
+## Chronos-3 in D-wabi 0.2.0
+
+Pass the FEV checkout and choose the Chronos-3 slot explicitly.
+
+```python
+from dwabi.fev import NativeFEV
+
+runtime = NativeFEV(
+    fev_root=".",
+    chronos="chronos3",
+    checkpoint_root="checkpoints",
+    thin_median=True,
+)
+decision = runtime.fit(task)
+forecasts = runtime.predict(task, decision)
+```
+
+Install the same D-wabi version and FEV checkout in the main and Chronos-3 environments. Point the environment variable `DWABI_CHRONOS3_PYTHON` to the Chronos-3 Python interpreter. The evaluated worker environment used `chronos-forecasting==3.0.0`, `transformers==5.18.0`, `datasets==4.5.0`, `numpy==2.2.6`, `pandas==2.2.3`, `pyarrow==22.0.0` and PyTorch 2.10 with CUDA 12.8. Place the pinned Chronos-3 Large checkpoint under `checkpoints/chronos3`. [Checkpoint revision and input contract](../src/dwabi/fev/chronos3_provider.py)
+
+With `thin_median=True`, pass `peer_reference=path` to opt in to a caller-supplied calibration reference. The file must match the provider roster and contain scored, earlier issued forecasts with their source families and availability clocks. The adapter excludes the receiving family's records, selects an anchor from eligible families and freezes the task's decision before its official issues. This option requires on-demand fitting. [Reference schema and validation](../src/dwabi/fev/peer_view.py)
+
 ## Checkpoint attribution
 
 Uses ci-proto, released by Continuous Intelligence. Continuous Intelligence does not endorse or approve this product or service. Checkpoint use is subject to its [original license](../src/dwabi/fev/CI_PROTO_LICENSE.txt). Each other provider retains its published terms, including the [Timestral license](https://huggingface.co/mistralai/Timestral-209M/blob/9874d252ab0aae16f7f7c999f98f98d6ad7d8365/LICENSE) and the [TimeH2O noncommercial license](https://huggingface.co/h2oai/timeh2o-v1/tree/1310be782553943a4c520d2810a98ce8f56b2709). The pretraining-overlap metadata follows the declarations for the pinned checkpoints in the FEV checkout. This repository distributes the adapter code and checkpoint references.

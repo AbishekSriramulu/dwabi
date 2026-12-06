@@ -10,9 +10,11 @@ from fev import Benchmark
 from dwabi import CutoffDecision
 
 from .cases import predict_at_cutoffs, predictions
-from .cutoff import METHOD, SUPPLEMENTAL, issue, read_policy
+from .chronos3_provider import CHRONOS3_PIN, Chronos3Provider
+from .cutoff import METHOD, SUPPLEMENTAL, input_bindings, issue, read_policy
 from .guarded import ROOT
 from .native_calendar import build_calendars, official_episode
+from .peer_view import PeerCalibration, PeerOverlay, read_reference
 from .providers import digest, make_provider
 
 
@@ -24,20 +26,33 @@ class _FittedTask:
     entry: dict
     decision: CutoffDecision
     definition: dict
+    overlay: PeerOverlay | None = None
 
 
 class NativeFEV:
     """Use an FEV checkout for its benchmark suite and pinned upstream provider adapters."""
 
     def __init__(self, *, fev_root, method=METHOD, checkpoint_root=None, device="cuda",
-                 policy_path=None, benchmark=None, families=None):
+                 policy_path=None, benchmark=None, families=None, chronos="chronos2", chronos3_python=None,
+                 thin_median=False, path_shape=False, peer_reference=None):
         if method != METHOD:
             raise ValueError(f"The FEV adapter implements {METHOD!r}.")
+        if chronos not in {"chronos2", "chronos3"}:
+            raise ValueError("Choose chronos2 or chronos3 for the Chronos member.")
         fev_root = Path(fev_root).resolve()
         self.models_root = fev_root / "models"
         self.checkpoint_root = checkpoint_root
         self.device = device
+        self.chronos3_python = chronos3_python
+        self.thin_median = thin_median
+        self.path_shape = path_shape
         self.provider_pins = json.loads((ROOT / "provider_pins.json").read_bytes())
+        if chronos == "chronos3":
+            self.provider_pins = {
+                (chronos if name == "chronos2" else name): (CHRONOS3_PIN if name == "chronos2" else pin)
+                for name, pin in self.provider_pins.items()
+            }
+        self.bindings = input_bindings(self.provider_pins)
         self.pins = {name: spec for name, spec in self.provider_pins.items() if name != SUPPLEMENTAL}
         self.providers = {}
         self._dataset_files = json.loads((ROOT / "dataset_files.json").read_bytes())["files"]
@@ -48,9 +63,12 @@ class NativeFEV:
         self._calendar = None
         policy_path = policy_path or os.environ.get("DWABI_FEV_POLICY")
         self._prepared = bool(policy_path)
+        if peer_reference is not None and (self._prepared or not thin_median or path_shape):
+            raise ValueError("Peer calibration needs a fresh fit of the supported thin-median base")
+        self._peer = None if peer_reference is None else read_reference(peer_reference, self.pins)
         if policy_path:
             state = json.loads(Path(policy_path).read_bytes())
-            self.schedule, self.decisions = read_policy(state, self.pins)
+            self.schedule, self.decisions = self.read_policy(state)
             self.task_definitions = state["task_definitions"]
 
     def check_data(self, task):
@@ -71,9 +89,12 @@ class NativeFEV:
 
     def provider(self, name):
         if name not in self.providers:
-            self.providers[name] = make_provider(
-                name, self.provider_pins[name], self.checkpoint_root, self.device, models_root=self.models_root,
-            )
+            if name == "chronos3":
+                self.providers[name] = Chronos3Provider(self.checkpoint_root, self.device, self.chronos3_python)
+            else:
+                self.providers[name] = make_provider(
+                    name, self.provider_pins[name], self.checkpoint_root, self.device, models_root=self.models_root,
+                )
         return self.providers[name]
 
     def _forecast(self, task, case, ends, members):
@@ -114,8 +135,22 @@ class NativeFEV:
         results = []
         for row in entry["official"]:
             episode = official_episode(task, row)
-            forecast = issue(task, episode.case, episode.ends, self.pins, self.provider, fitted.decision)
-            results.append(predictions(task, forecast.values))
+            saved = {}
+            overlay = fitted.overlay
+            anchor = None if overlay is None else overlay.anchor
+
+            def witness(name, rows, values):
+                if name == anchor:
+                    saved.update(zip(rows, values, strict=True))
+
+            forecast = issue(task, episode.case, episode.ends, self.pins, self.provider, fitted.decision,
+                             path_shape=self.path_shape, witness=witness if anchor is not None else None)
+            issued = forecast.values
+            if anchor is not None:
+                if set(saved) != set(range(len(issued))):
+                    raise ValueError("The probability anchor did not forecast every native recipient")
+                issued = overlay.apply(issued, np.stack([saved[i] for i in range(len(issued))]))
+            results.append(predictions(task, issued))
         return results
 
     def _fit_one(self, task):
@@ -132,6 +167,13 @@ class NativeFEV:
             raise ValueError("Supply a benchmark and source-lineage file containing the requested task.")
         if task.to_dict() != definitions[name]:
             raise ValueError("The task definition differs from its declared calibration calendar.")
-        state = fit(self, [task], {name: schedule[name]}, {name: local[name]} if name in local else {})
-        entries, decisions = read_policy(state, self.pins)
-        return _FittedTask(entries[name], decisions[name], state["task_definitions"][name])
+        observer = None if self._peer is None else PeerCalibration(self._peer, schedule[name]["family"])
+        state = fit(self, [task], {name: schedule[name]}, {name: local[name]} if name in local else {},
+                    observe=None if observer is None else observer.observe)
+        entries, decisions = self.read_policy(state)
+        overlay = None if observer is None else observer.freeze(decisions[name].quantile.issue_at, state["local_used"][name])
+        return _FittedTask(entries[name], decisions[name], state["task_definitions"][name], overlay)
+
+    def read_policy(self, state):
+        return read_policy(state, self.pins, inputs=self.bindings, thin_median=self.thin_median,
+                           path_shape=self.path_shape)

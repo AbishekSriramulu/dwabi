@@ -113,10 +113,12 @@ def registered_episodes(task, entry, local, models):
             yield episode, members
 
 
-def fit(model, tasks, schedule, local, bank=None):
+def fit(model, tasks, schedule, local, bank=None, *, observe=None):
     """Fit on issued shared and local windows. Official outcomes never enter this function."""
     started = perf_counter()
     models = tuple(model.pins)
+    thin_median = bool(getattr(model, "thin_median", False))
+    path_shape = bool(getattr(model, "path_shape", False))
     families = {name: entry["family"] for name, entry in schedule.items()}
     validation, task_definitions, decisions, local_used, gates = {}, {}, {}, {}, {}
     counts = {k: 0 for k in ("shared", "local", "defined_point", "supplemental")}
@@ -136,6 +138,8 @@ def fit(model, tasks, schedule, local, bank=None):
                 raise ValueError("Earlier forecasts have an incomplete or reordered provider roster.")
             common = comparison_inputs(task, case, laws[members[0]])
             losses = native_sql(task, common, laws)
+            if observe is not None:
+                observe(task, row, laws, common, losses)
             counts[row["namespace"]] += 1
             if row["namespace"] == "shared":
                 counts["defined_point"] += record(point, task, families[name], row, common["y_true"], laws)
@@ -150,7 +154,7 @@ def fit(model, tasks, schedule, local, bank=None):
                 evidence.append((row, losses))
         if held:
             validation[name] = held
-        base = shared.freeze(issue_at=entry["source_family_boundary_ns"])
+        base = shared.freeze(issue_at=entry["source_family_boundary_ns"], thin_median=thin_median)
         candidate, eligible = local_snapshot(shared, evidence, local.get(name), entry, entry["own_boundary_ns"])
         gate = qualification_as_of({name: held}, {name: families[name]}, entry["own_boundary_ns"], models)
         local_used[name] = eligible and gate["qualified"]
@@ -160,8 +164,10 @@ def fit(model, tasks, schedule, local, bank=None):
         print(f"{name}: earlier comparisons fitted", flush=True)
     if decisions.keys() != schedule.keys():
         raise ValueError("Every native task needs one fitted decision.")
-    return {"method": METHOD, "dwabi_version": VERSION, "inputs": input_bindings(), "members": list(models),
+    return {"method": METHOD, "dwabi_version": VERSION,
+            "inputs": input_bindings(getattr(model, "provider_pins", None)), "members": list(models),
             "supplemental": SUPPLEMENTAL, "budget": asdict(BUDGET), "tasks": decisions, "schedule": schedule,
+            "thin_median": thin_median, "path_shape": path_shape,
             "task_definitions": task_definitions, "calibration_history": CALIBRATION_HISTORY,
             "local": local, "local_used": local_used, "local_gate": gates, "local_held": validation,
             "counts": counts, "seconds": perf_counter() - started}
@@ -178,6 +184,10 @@ def main():
     parser.add_argument("--fev-root", type=Path, required=True, help="Path to the FEV checkout.")
     parser.add_argument("--checkpoint-root", type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--chronos", choices=("chronos2", "chronos3"), default="chronos2")
+    parser.add_argument("--chronos3-python", type=Path)
+    parser.add_argument("--thin-median", action="store_true")
+    parser.add_argument("--path-shape", action="store_true")
     parser.add_argument("--forecast-bank", type=Path)
     parser.add_argument("--issue-member", help="Generate one provider's earlier forecasts into the bank.")
     args = parser.parse_args()
@@ -187,11 +197,13 @@ def main():
         parser.error("Specify a fresh policy output path.")
     tasks = fev.Benchmark.from_yaml(str(args.benchmark)).tasks
     families = json.loads(args.families.read_bytes())
-    model = NativeFEV(fev_root=args.fev_root, checkpoint_root=args.checkpoint_root, device=args.device)
+    model = NativeFEV(fev_root=args.fev_root, checkpoint_root=args.checkpoint_root, device=args.device,
+                      chronos=args.chronos, chronos3_python=args.chronos3_python,
+                      thin_median=args.thin_median, path_shape=args.path_shape)
     for task in tasks:
         model.check_data(task)
     schedule, local = build_calendars(tasks, {t.task_name: families[t.task_name] for t in tasks})
-    bank = ForecastBank(args.forecast_bank, input_bindings()) if args.forecast_bank else None
+    bank = ForecastBank(args.forecast_bank, model.bindings) if args.forecast_bank else None
     if args.issue_member:
         if args.issue_member not in model.provider_pins:
             parser.error("Choose a provider in provider_pins.json.")

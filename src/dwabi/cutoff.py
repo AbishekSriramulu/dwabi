@@ -148,7 +148,7 @@ class CutoffEnsemble:
     when the member's median is also its point.
     """
 
-    def __init__(self, models, *, epsilon=0., supplemental=None, budget=None):
+    def __init__(self, models, *, epsilon=0., supplemental=None, budget=None, path_shape=False):
         if not isinstance(models, Mapping) or any(not callable(model) for model in models.values()):
             raise ValueError("Supply a mapping of named callable forecasters.")
         if (supplemental is None) != (budget is None) or (
@@ -158,6 +158,7 @@ class CutoffEnsemble:
         self.models = _roster((name for name in models if name != supplemental), supplemental)
         self.supplemental = supplemental
         self.budget = budget
+        self.path_shape = path_shape
         self.epsilon = float(epsilon)
         if not np.isfinite(self.epsilon) or self.epsilon < 0.:
             raise ValueError("WAPE epsilon must be finite and nonnegative.")
@@ -236,7 +237,13 @@ class CutoffEnsemble:
                 laws[self.supplemental] = extra
             pool = [laws[name][..., 1:] if name == self.supplemental
                     else _ordered_deciles(laws[name][..., 1:]) for name in members]
-            q = np.median(np.stack(pool, axis=-1), axis=-1)
+            stacked = np.stack(pool, axis=-1)
+            q = np.median(stacked, axis=-1)
+            if quantile.thin_pool:
+                short = [members.index(name) for name in quantile.thin_pool]
+                q = 0.5 * q + 0.5 * np.median(stacked[..., short], axis=-1)
+            if self.path_shape:
+                q = _shape_project(q, stacked)
             rows = list(cohort.rows)
             values[rows, ..., 0] = point
             values[rows, ..., 1:] = q
@@ -250,3 +257,24 @@ class CutoffEnsemble:
         if values.shape != (*shape, 10) or not np.isfinite(values).all():
             raise ValueError(f"{name}: supply finite forecasts on the recipient, lead, target and decile axes.")
         return values
+
+
+def _shape_project(quantiles, donors):
+    """Align the median path within the donor envelope, preserving its mean level."""
+    if quantiles.shape[1] == 1:
+        return quantiles
+    signal = donors[..., 4, :].mean(axis=-1) - quantiles[..., 4]
+    signal -= signal.mean(axis=1, keepdims=True)
+    lower = (donors.min(axis=-1) - quantiles).max(axis=-1)
+    upper = (donors.max(axis=-1) - quantiles).min(axis=-1)
+    bounded = np.clip(signal, lower, upper)
+    left = (signal - upper).min(axis=1, keepdims=True)
+    right = (signal - lower).max(axis=1, keepdims=True)
+    for _ in range(40):
+        dual = 0.5 * left + 0.5 * right
+        positive = np.clip(signal - dual, lower, upper).sum(axis=1, keepdims=True) > 0.0
+        left = np.where(positive, dual, left)
+        right = np.where(positive, right, dual)
+    shift = np.clip(signal - (0.5 * left + 0.5 * right), lower, upper)
+    shift = np.where(bounded.sum(axis=1, keepdims=True) == 0.0, bounded, shift)
+    return quantiles + 0.5 * shift[..., None]

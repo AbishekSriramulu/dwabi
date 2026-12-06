@@ -32,12 +32,13 @@ class QuantileDecision:
     admitted: tuple[str, ...] = ()
     fallback_origins: tuple[int | str, ...] = ()
     admitted_origins: tuple[int | str, ...] = ()
+    thin_pool: tuple[str, ...] = ()
 
     def __post_init__(self):
         models = _roster(self.models, self.supplemental)
         object.__setattr__(self, "models", models)
         object.__setattr__(self, "issue_at", _clock(self.issue_at))
-        for field in ("fallback", "admitted", "fallback_origins", "admitted_origins"):
+        for field in ("fallback", "admitted", "fallback_origins", "admitted_origins", "thin_pool"):
             object.__setattr__(self, field, tuple(getattr(self, field)))
         if len(self.fallback) not in (3, len(models)) or len(set(self.fallback)) != len(self.fallback):
             raise ValueError("Use a three-model fallback or the complete original roster.")
@@ -49,6 +50,12 @@ class QuantileDecision:
             or len(set(self.admitted_origins)) < 3
         ):
             raise ValueError("An admitted triple requires three common earlier comparisons and a supplemental roster.")
+        if self.thin_pool and (
+            self.fallback != models or self.admitted or len(set(self.thin_pool)) != 3
+            or len(self.thin_pool) != 3 or not set(self.thin_pool) <= set(models)
+            or not 1 <= len(set(self.fallback_origins)) <= 2
+        ):
+            raise ValueError("A thin-history pool requires one or two ordinary earlier comparisons.")
 
 
 @dataclass(frozen=True)
@@ -93,16 +100,21 @@ class QuantileHistory:
             raise ValueError("Matched quantile losses must be nonnegative, finite or undefined.")
         self._records[origin] = _LossIssue(origin, issued_at, first_target_at, available_at, values)
 
-    def freeze(self, *, issue_at):
+    def freeze(self, *, issue_at, thin_median=False):
         """Freeze decisions using strictly earlier disjoint outcomes."""
         issue_at = _clock(issue_at)
         length = len(self.models)
         rows = tuple(self._records.values())
         ordinary = tuple(r for r in _mature(rows, issue_at) if all(x is not None for x in r.losses[:length]))
         fallback = self.models
-        if len(ordinary) >= 3:
+        thin_pool = ()
+        if ordinary and (len(ordinary) >= 3 or thin_median):
             rank = sorted(range(length), key=lambda i: np.mean([r.losses[i] for r in ordinary]))
-            fallback = tuple(self.models[i] for i in rank[:3])
+            shortlist = tuple(self.models[i] for i in rank[:3])
+            if len(ordinary) >= 3:
+                fallback = shortlist
+            elif shortlist != fallback:
+                thin_pool = shortlist
         choice, common = (), ()
         if self.supplemental is not None:
             common = _mature((r for r in rows if all(x is not None for x in r.losses)), issue_at)
@@ -111,4 +123,4 @@ class QuantileHistory:
                 rank = sorted(range(len(roster)), key=lambda i: fmean(r.losses[i] for r in common))
                 choice = tuple(roster[i] for i in rank[:3])
         return QuantileDecision(self.models, self.supplemental, issue_at, fallback, choice,
-                                tuple(r.origin for r in ordinary), tuple(r.origin for r in common))
+                                tuple(r.origin for r in ordinary), tuple(r.origin for r in common), thin_pool)

@@ -146,6 +146,7 @@ def provider_binding(model, name):
         "ci": "_ci_runtime.py",
         "timestral": "_timestral_runtime.py",
         "chronos2": "chronos_missing.py",
+        "chronos3": "chronos3_provider.py",
         "toto2": "toto_short_history.py",
     }
     if name in extra:

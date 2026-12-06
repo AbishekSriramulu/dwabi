@@ -14,6 +14,8 @@ python -m pip install dwabi
 
 Uses ci-proto, released by Continuous Intelligence. Continuous Intelligence does not endorse or approve this product or service. The D-wabi Python package is MIT-licensed and ships without model weights. The published FEV configuration uses noncommercial checkpoints. For commercial forecasting, supply models and data licensed for your intended use. [Package license](https://github.com/AbishekSriramulu/dwabi/blob/v0.1.2/LICENSE) · [Benchmark licenses and attribution](https://github.com/AbishekSriramulu/dwabi/tree/main/results/fev/native#licensing)
 
+Version 0.2.0 adds Chronos-3 support and an optional calibration reference in the FEV adapter. For configuration and requirements, see the [FEV adapter guide](https://github.com/AbishekSriramulu/dwabi/blob/v0.2.0/docs/FEV.md).
+
 ## Fit a panel
 
 ```python

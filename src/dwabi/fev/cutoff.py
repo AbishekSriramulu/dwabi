@@ -23,9 +23,11 @@ VERSION = version("dwabi")
 LEVELS = tuple(i / 10. for i in range(1, 10))
 
 
-def input_bindings():
-    return {name: sha256(json.dumps(json.loads((ROOT / name).read_bytes()), sort_keys=True).encode()).hexdigest()
-            for name in ("provider_pins.json", "dataset_files.json")}
+def input_bindings(provider_pins=None):
+    provider_pins = json.loads((ROOT / "provider_pins.json").read_bytes()) if provider_pins is None else provider_pins
+    metadata = {"provider_pins.json": provider_pins,
+                "dataset_files.json": json.loads((ROOT / "dataset_files.json").read_bytes())}
+    return {name: sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() for name, body in metadata.items()}
 
 
 def series_inputs(task, case, ends):
@@ -60,7 +62,7 @@ def scoped_case(case, cohort):
     return issued_view(window, previous, ahead), previous, ahead, keys, dates[rows], scoped
 
 
-def issue(task, case, ends, members, provider, decision):
+def issue(task, case, ends, members, provider, decision, *, path_shape=False, witness=None):
     """Issue the frozen wheel policy, loading providers only when the wheel requests them."""
     model_task = copy(task)
     model_task._freq = task.freq
@@ -73,11 +75,15 @@ def issue(task, case, ends, members, provider, decision):
                 # Calls for a cutoff are consecutive. Keep only the currently issued Arrow view.
                 cache.clear()
                 cache[cohort.issue_at] = scoped_case(case, cohort)
-            return provider(name)(model_task, cache[cohort.issue_at])
+            values = provider(name)(model_task, cache[cohort.issue_at])
+            if witness is not None:
+                witness(name, cohort.rows, values)
+            return values
         return forecast
 
     ensemble = CutoffEnsemble({name: bind(name) for name in (*members, SUPPLEMENTAL)},
-                              epsilon=epsilon(task), supplemental=SUPPLEMENTAL, budget=BUDGET)
+                              epsilon=epsilon(task), supplemental=SUPPLEMENTAL, budget=BUDGET,
+                              path_shape=path_shape)
     return ensemble.predict(series_inputs(task, case, ends), decision=decision)
 
 
@@ -97,12 +103,14 @@ def native_sql(task, common, laws):
     return losses
 
 
-def read_policy(path, members):
+def read_policy(path, members, *, inputs=None, thin_median=False, path_shape=False):
     members = tuple(members)
+    inputs = input_bindings() if inputs is None else inputs
     state = path if isinstance(path, dict) else json.loads(Path(path).read_bytes())
     schedule = state["schedule"]
     if (state["dwabi_version"] != VERSION or state["method"] != METHOD
-            or state["inputs"] != input_bindings() or tuple(state["members"]) != members
+            or state["inputs"] != inputs or tuple(state["members"]) != members
+            or state.get("thin_median", False) != thin_median or state.get("path_shape", False) != path_shape
             or state["supplemental"] != SUPPLEMENTAL
             or state["budget"] != {"context_limit": BUDGET.context_limit, "max_cells": BUDGET.max_cells}
             or state["tasks"].keys() != schedule.keys() or state.get("task_definitions", {}).keys() != schedule.keys()):
@@ -131,6 +139,7 @@ def read_policy(path, members):
             if q.issue_at != p.issue_at:
                 raise ValueError("The shared quantile and point decisions have different cutoffs.")
         if (p.models != members or q.models != members or q.supplemental != SUPPLEMENTAL
+                or (q.thin_pool and not thin_median)
                 or p.issue_at != entry["source_family_boundary_ns"]
                 or not (set(p.ordinal_origins) | set(q.admitted_origins)) <= shared
                 or not set(q.fallback_origins) <= possible):
